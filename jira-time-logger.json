@@ -1,0 +1,1189 @@
+// ==UserScript==
+// @name         Jira Time Logger Phase 2
+// @namespace    https://stephkondak.atlassian.net/
+// @version      0.2.0
+// @description  Multi-timer Jira worklog helper with stacked timers, pause/restart/log, and bulk logging.
+// @author       OpenAI
+// @match        https://*.atlassian.net/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  "use strict";
+
+  const STORAGE_KEY = "jiraTimeLoggerPhase2.v1";
+  const UI_ID = "tm-jira-time-logger";
+  const BACKDROP_ID = "tm-jira-time-logger-backdrop";
+  const MODAL_ID = "tm-jira-time-logger-modal";
+  const TOAST_ID = "tm-jira-time-logger-toast";
+  const LAUNCHER_ID = "tm-jira-time-logger-launcher";
+
+  const DEFAULT_STATE = {
+    timers: {},
+    ui: {
+      minimized: false,
+      hidden: false,
+      manuallyEditedIssueInput: false
+    }
+  };
+
+  let state = null;
+  let tickIntervalHandle = null;
+  let navObserver = null;
+  let issueInputFocused = false;
+  let lastKnownHref = location.href;
+
+  async function getValue(key, fallback) {
+    try {
+      if (typeof GM_getValue === "function") return await GM_getValue(key, fallback);
+    } catch (_) {}
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  async function setValue(key, value) {
+    try {
+      if (typeof GM_setValue === "function") {
+        await GM_setValue(key, value);
+        return;
+      }
+    } catch (_) {}
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (_) {}
+  }
+
+  async function persist() {
+    await setValue(STORAGE_KEY, state);
+  }
+
+  function nowIso() {
+    return new Date().toISOString();
+  }
+
+  function deepClone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function sortTimers(timersObj) {
+  return Object.values(timersObj).sort((a, b) => {
+    return a.issueKey.localeCompare(b.issueKey, undefined, {
+      numeric: true,
+      sensitivity: "base"
+    });
+  });
+}
+
+  function normalizeTimer(timer) {
+    if (!timer) return null;
+
+    const normalized = {
+      issueKey: (timer.issueKey || "").toUpperCase(),
+      summary: timer.summary || "",
+      segments: Array.isArray(timer.segments) ? timer.segments : [],
+      status: timer.status || "idle",
+      createdAt: timer.createdAt || nowIso(),
+      lastUpdatedAt: timer.lastUpdatedAt || nowIso()
+    };
+
+    const hasOpenSegment = normalized.segments.some(seg => seg && seg.start && !seg.end);
+    if (normalized.status === "running" && !hasOpenSegment) {
+      normalized.status = normalized.segments.length ? "paused" : "idle";
+    }
+    if (normalized.status === "idle" && hasOpenSegment) {
+      normalized.status = "running";
+    }
+
+    return normalized;
+  }
+
+  function normalizeState(rawState) {
+    const base = {
+      ...deepClone(DEFAULT_STATE),
+      ...(rawState || {}),
+      ui: {
+        ...deepClone(DEFAULT_STATE).ui,
+        ...((rawState && rawState.ui) || {})
+      },
+      timers: {}
+    };
+
+    const rawTimers = (rawState && rawState.timers) || {};
+    for (const [, timer] of Object.entries(rawTimers)) {
+      const normalized = normalizeTimer(timer);
+      if (normalized && normalized.issueKey) {
+        base.timers[normalized.issueKey] = normalized;
+      }
+    }
+
+    return base;
+  }
+
+  function scheduleRender() {
+    window.requestAnimationFrame(() => {
+      renderAll();
+      syncIssueInput();
+      updateElapsedDisplays();
+    });
+  }
+
+  function jiraBaseUrl() {
+    return `${window.location.origin}`;
+  }
+
+  async function jiraFetch(path, options = {}) {
+    const resp = await fetch(`${jiraBaseUrl()}${path}`, {
+      credentials: "include",
+      headers: {
+        "Accept": "application/json",
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(options.headers || {})
+      },
+      ...options
+    });
+
+    let body = null;
+    const contentType = resp.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      body = await resp.json().catch(() => null);
+    } else {
+      body = await resp.text().catch(() => null);
+    }
+
+    if (!resp.ok) {
+      const message =
+        (body && body.errorMessages && body.errorMessages.join("; ")) ||
+        (body && body.errors && JSON.stringify(body.errors)) ||
+        `${resp.status} ${resp.statusText}`;
+      throw new Error(message);
+    }
+
+    return body;
+  }
+
+  async function fetchIssue(issueKey) {
+    const fields = ["summary"];
+    const path = `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=${encodeURIComponent(fields.join(","))}`;
+    return await jiraFetch(path, { method: "GET" });
+  }
+
+  function formatJiraStarted(date) {
+    const pad = (n, len = 2) => String(n).padStart(len, "0");
+
+    const year = date.getFullYear();
+    const month = pad(date.getMonth() + 1);
+    const day = pad(date.getDate());
+    const hour = pad(date.getHours());
+    const min = pad(date.getMinutes());
+    const sec = pad(date.getSeconds());
+    const ms = pad(date.getMilliseconds(), 3);
+
+    const offsetMinutes = -date.getTimezoneOffset();
+    const sign = offsetMinutes >= 0 ? "+" : "-";
+    const abs = Math.abs(offsetMinutes);
+    const offH = pad(Math.floor(abs / 60));
+    const offM = pad(abs % 60);
+
+    return `${year}-${month}-${day}T${hour}:${min}:${sec}.${ms}${sign}${offH}${offM}`;
+  }
+
+  async function addWorklog(issueKey, startedDate, timeSpentSeconds, commentText) {
+    const body = {
+      started: formatJiraStarted(startedDate),
+      timeSpentSeconds
+    };
+
+    if (commentText && commentText.trim()) {
+      body.comment = {
+        type: "doc",
+        version: 1,
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: commentText.trim()
+              }
+            ]
+          }
+        ]
+      };
+    }
+
+    return await jiraFetch(`/rest/api/3/issue/${encodeURIComponent(issueKey)}/worklog`, {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+  }
+
+  function extractIssueKeyFromLocation() {
+    const href = window.location.href;
+    const pathname = window.location.pathname;
+    const params = new URLSearchParams(window.location.search);
+
+    const browseMatch = pathname.match(/\/browse\/([A-Z][A-Z0-9_]*-\d+)\b/i);
+    if (browseMatch) return browseMatch[1].toUpperCase();
+
+    const selectedIssue = params.get("selectedIssue");
+    if (selectedIssue && /^[A-Z][A-Z0-9_]*-\d+$/i.test(selectedIssue)) {
+      return selectedIssue.toUpperCase();
+    }
+
+    const genericUrlMatch = href.match(/\b([A-Z][A-Z0-9_]*-\d+)\b/i);
+    if (genericUrlMatch) return genericUrlMatch[1].toUpperCase();
+
+    return null;
+  }
+
+  function extractIssueKeyFromDom() {
+    const selectors = [
+      '[data-testid="issue.views.issue-base.foundation.breadcrumbs.current-issue.item"]',
+      '[data-testid="issue.views.issue-base.foundation.issue-heading"]',
+      '[data-testid="platform-card.common.ui.key.key"]',
+      'a[href*="/browse/"]'
+    ];
+
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        const text = (node.textContent || "").trim();
+        const match = text.match(/\b([A-Z][A-Z0-9_]*-\d+)\b/i);
+        if (match) return match[1].toUpperCase();
+
+        const href = node.getAttribute && node.getAttribute("href");
+        if (href) {
+          const hrefMatch = href.match(/\/browse\/([A-Z][A-Z0-9_]*-\d+)\b/i);
+          if (hrefMatch) return hrefMatch[1].toUpperCase();
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function detectCurrentIssueKey() {
+    return extractIssueKeyFromLocation() || extractIssueKeyFromDom();
+  }
+
+  function createTimer(issueKey, summary) {
+    return {
+      issueKey: issueKey.toUpperCase(),
+      summary: summary || "",
+      segments: [],
+      status: "idle",
+      createdAt: nowIso(),
+      lastUpdatedAt: nowIso()
+    };
+  }
+
+  function ensureTimer(issueKey, summary = "") {
+    const key = issueKey.toUpperCase();
+    if (!state.timers[key]) {
+      state.timers[key] = createTimer(key, summary);
+    }
+    if (summary && !state.timers[key].summary) {
+      state.timers[key].summary = summary;
+    }
+    state.timers[key].lastUpdatedAt = nowIso();
+    return state.timers[key];
+  }
+
+  function getRunningSegment(timer) {
+    if (!timer || !Array.isArray(timer.segments)) return null;
+    return timer.segments.find(seg => seg && seg.start && !seg.end) || null;
+  }
+
+  function timerElapsedMs(timer, now = Date.now()) {
+    if (!timer) return 0;
+    let total = 0;
+    for (const seg of timer.segments) {
+      if (!seg || !seg.start) continue;
+      const startMs = new Date(seg.start).getTime();
+      const endMs = seg.end ? new Date(seg.end).getTime() : now;
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        total += (endMs - startMs);
+      }
+    }
+    return total;
+  }
+
+  function roundToNearestMinuteSeconds(ms) {
+    return Math.max(60, Math.round(ms / 60000) * 60);
+  }
+
+  function firstStartDate(timer) {
+    if (!timer || !timer.segments.length) return null;
+    const first = timer.segments[0];
+    return first && first.start ? new Date(first.start) : null;
+  }
+
+  async function startTimerForIssue(issueKey, summary) {
+    if (!issueKey) throw new Error("Issue key is required.");
+
+    const timer = ensureTimer(issueKey, summary);
+    if (timer.status === "running") return timer;
+
+    timer.segments.push({ start: nowIso(), end: null });
+    timer.status = "running";
+    timer.lastUpdatedAt = nowIso();
+
+    await persist();
+    renderAll();
+    return timer;
+  }
+
+  async function pauseTimer(issueKey) {
+    const timer = state.timers[issueKey];
+    if (!timer || timer.status !== "running") return;
+    const seg = getRunningSegment(timer);
+    if (seg) seg.end = nowIso();
+    timer.status = timer.segments.length ? "paused" : "idle";
+    timer.lastUpdatedAt = nowIso();
+    await persist();
+    renderAll();
+  }
+
+  async function restartTimer(issueKey) {
+    const timer = state.timers[issueKey];
+    if (!timer) return;
+    if (timer.status === "running") return;
+    timer.segments.push({ start: nowIso(), end: null });
+    timer.status = "running";
+    timer.lastUpdatedAt = nowIso();
+    await persist();
+    renderAll();
+  }
+
+  async function removeTimer(issueKey) {
+    delete state.timers[issueKey];
+    await persist();
+    renderAll();
+    syncIssueInput();
+  }
+
+  function formatElapsed(ms) {
+    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    const pad = n => String(n).padStart(2, "0");
+    if (hours > 0) return `${hours}:${pad(minutes)}:${pad(seconds)}`;
+    return `${minutes}:${pad(seconds)}`;
+  }
+
+  function formatDurationForHuman(seconds) {
+    const s = Math.max(0, Math.round(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+
+    if (h > 0 && m > 0) return `${h}h ${m}m`;
+    if (h > 0) return `${h}h`;
+    return `${Math.max(1, m)}m`;
+  }
+
+  function formatDateTimeLocal(date) {
+    return date.toLocaleString([], {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit"
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#039;");
+  }
+
+  function injectStyles() {
+    if (document.getElementById(UI_ID + "-styles")) return;
+
+    const style = document.createElement("style");
+    style.id = UI_ID + "-styles";
+    style.textContent = `
+      #${UI_ID} {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 999999;
+        width: 420px;
+        max-width: calc(100vw - 32px);
+        background: rgba(20,20,20,0.96);
+        color: #fff;
+        border: 1px solid rgba(255,255,255,0.14);
+        border-radius: 12px;
+        box-shadow: 0 18px 40px rgba(0,0,0,0.3);
+        font: 12px/1.35 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+        overflow: hidden;
+      }
+
+      #${UI_ID}.tm-hidden {
+        display: none;
+      }
+
+      #${UI_ID} .tm-header,
+      #${UI_ID} .tm-row,
+      #${UI_ID} .tm-footer {
+        padding: 10px 12px;
+      }
+
+      #${UI_ID} .tm-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        border-bottom: 1px solid rgba(255,255,255,0.1);
+        font-weight: 600;
+      }
+
+      #${UI_ID} .tm-header-actions,
+      #${UI_ID} .tm-row-actions,
+      #${UI_ID} .tm-footer-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      #${UI_ID} .tm-button,
+      #${UI_ID} button {
+        appearance: none;
+        border: 1px solid rgba(255,255,255,0.16);
+        border-radius: 8px;
+        background: rgba(255,255,255,0.08);
+        color: #fff;
+        padding: 4px 8px;
+        font: inherit;
+        cursor: pointer;
+      }
+
+      #${UI_ID} .tm-button:hover,
+      #${UI_ID} button:hover {
+        background: rgba(255,255,255,0.14);
+      }
+
+      #${UI_ID} .tm-body {
+        display: block;
+        max-height: 60vh;
+        overflow-y: auto;
+      }
+
+      #${UI_ID}.tm-minimized .tm-body {
+        display: none;
+      }
+
+      #${UI_ID} .tm-row {
+        border-bottom: 1px solid rgba(255,255,255,0.08);
+      }
+
+      #${UI_ID} .tm-issue-line {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 8px;
+      }
+
+      #${UI_ID} .tm-issue-meta {
+        min-width: 0;
+      }
+
+      #${UI_ID} .tm-issue-key {
+        font-weight: 700;
+      }
+
+      #${UI_ID} .tm-issue-summary {
+        margin-top: 2px;
+        color: rgba(255,255,255,0.72);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      #${UI_ID} .tm-elapsed {
+        font-variant-numeric: tabular-nums;
+        font-feature-settings: "tnum";
+        min-width: 72px;
+        text-align: right;
+        font-weight: 700;
+      }
+
+      #${UI_ID} .tm-footer-label {
+        margin-bottom: 6px;
+        color: rgba(255,255,255,0.72);
+      }
+
+      #${UI_ID} .tm-footer-entry {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+      }
+
+      #${UI_ID} input[type="text"] {
+        width: 100%;
+        background: rgba(255,255,255,0.08);
+        color: #fff;
+        border: 1px solid rgba(255,255,255,0.16);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font: inherit;
+        box-sizing: border-box;
+      }
+
+      #${BACKDROP_ID} {
+        position: fixed;
+        inset: 0;
+        z-index: 999997;
+        background: rgba(0,0,0,0.36);
+        display: none;
+      }
+
+      #${MODAL_ID} {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        z-index: 999998;
+        width: 520px;
+        max-width: calc(100vw - 32px);
+        background: rgba(20,20,20,0.98);
+        color: #fff;
+        border: 1px solid rgba(255,255,255,0.14);
+        border-radius: 12px;
+        box-shadow: 0 24px 60px rgba(0,0,0,0.36);
+        padding: 14px;
+        display: none;
+        font: 12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+      }
+
+      #${MODAL_ID} .tm-modal-title {
+        font-weight: 700;
+        font-size: 14px;
+        margin-bottom: 10px;
+      }
+
+      #${MODAL_ID} .tm-modal-grid {
+        display: grid;
+        grid-template-columns: 110px 1fr;
+        gap: 6px 10px;
+        margin-bottom: 12px;
+      }
+
+      #${MODAL_ID} .tm-modal-label {
+        color: rgba(255,255,255,0.72);
+      }
+
+      #${MODAL_ID} textarea {
+        width: 100%;
+        min-height: 80px;
+        resize: vertical;
+        background: rgba(255,255,255,0.08);
+        color: #fff;
+        border: 1px solid rgba(255,255,255,0.16);
+        border-radius: 8px;
+        padding: 8px 10px;
+        box-sizing: border-box;
+        font: inherit;
+      }
+
+      #${MODAL_ID} .tm-modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 12px;
+      }
+
+      #${MODAL_ID} .tm-bulk-row {
+        border-top: 1px solid rgba(255,255,255,0.08);
+        padding: 10px 0;
+      }
+
+      #${MODAL_ID} .tm-bulk-meta {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+
+      #${TOAST_ID} {
+        position: fixed;
+        left: 50%;
+        bottom: 20px;
+        transform: translateX(-50%);
+        z-index: 999999;
+        background: rgba(20,20,20,0.95);
+        color: #fff;
+        padding: 10px 14px;
+        border-radius: 10px;
+        border: 1px solid rgba(255,255,255,0.14);
+        box-shadow: 0 12px 32px rgba(0,0,0,0.26);
+        font: 12px/1.35 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+        display: none;
+        max-width: calc(100vw - 32px);
+      }
+
+      #${LAUNCHER_ID} {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 999998;
+        background: rgba(20,20,20,0.95);
+        color: #fff;
+        border: 1px solid rgba(255,255,255,0.14);
+        border-radius: 12px;
+        padding: 10px 12px;
+        cursor: pointer;
+        font: 12px/1.2 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+        display: none;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function ensureUiShell() {
+    injectStyles();
+
+    if (!document.getElementById(UI_ID)) {
+      const panel = document.createElement("div");
+      panel.id = UI_ID;
+      document.body.appendChild(panel);
+    }
+
+    if (!document.getElementById(BACKDROP_ID)) {
+      const backdrop = document.createElement("div");
+      backdrop.id = BACKDROP_ID;
+      backdrop.addEventListener("click", closeModal);
+      document.body.appendChild(backdrop);
+    }
+
+    if (!document.getElementById(MODAL_ID)) {
+      const modal = document.createElement("div");
+      modal.id = MODAL_ID;
+      document.body.appendChild(modal);
+    }
+
+    if (!document.getElementById(TOAST_ID)) {
+      const toast = document.createElement("div");
+      toast.id = TOAST_ID;
+      document.body.appendChild(toast);
+    }
+
+    if (!document.getElementById(LAUNCHER_ID)) {
+      const launcher = document.createElement("div");
+      launcher.id = LAUNCHER_ID;
+      launcher.textContent = "Time Logger";
+      launcher.addEventListener("click", async () => {
+        state.ui.hidden = false;
+        await persist();
+        renderAll();
+      });
+      document.body.appendChild(launcher);
+    }
+  }
+
+  function showToast(message, isError = false) {
+    const toast = document.getElementById(TOAST_ID);
+    if (!toast) return;
+    toast.textContent = message;
+    toast.style.display = "block";
+    toast.style.borderColor = isError ? "rgba(255,120,120,0.35)" : "rgba(255,255,255,0.14)";
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => {
+      toast.style.display = "none";
+    }, 3200);
+  }
+
+  function closeModal() {
+    const backdrop = document.getElementById(BACKDROP_ID);
+    const modal = document.getElementById(MODAL_ID);
+    if (backdrop) backdrop.style.display = "none";
+    if (modal) modal.style.display = "none";
+  }
+
+  function openSingleLogModal(issueKey) {
+    const timer = state.timers[issueKey];
+    if (!timer) return;
+
+    const modal = document.getElementById(MODAL_ID);
+    const backdrop = document.getElementById(BACKDROP_ID);
+    if (!modal || !backdrop) return;
+
+    const elapsedMs = timerElapsedMs(timer);
+    const roundedSeconds = roundToNearestMinuteSeconds(elapsedMs);
+    const started = firstStartDate(timer);
+    const ended = new Date();
+
+    modal.innerHTML = `
+      <div class="tm-modal-title">Log time for ${escapeHtml(timer.issueKey)}</div>
+      <div class="tm-modal-grid">
+        <div class="tm-modal-label">Issue</div>
+        <div>${escapeHtml(timer.issueKey)}${timer.summary ? ` — ${escapeHtml(timer.summary)}` : ""}</div>
+
+        <div class="tm-modal-label">Start</div>
+        <div>${started ? escapeHtml(formatDateTimeLocal(started)) : "—"}</div>
+
+        <div class="tm-modal-label">End</div>
+        <div>${escapeHtml(formatDateTimeLocal(ended))}</div>
+
+        <div class="tm-modal-label">Elapsed</div>
+        <div>${escapeHtml(formatElapsed(elapsedMs))}</div>
+
+        <div class="tm-modal-label">Rounded</div>
+        <div>${escapeHtml(formatDurationForHuman(roundedSeconds))}</div>
+      </div>
+
+      <div style="margin-bottom:6px; color: rgba(255,255,255,0.72);">Log message</div>
+      <textarea id="tm-log-comment" placeholder="Optional comment"></textarea>
+
+      <div class="tm-modal-actions">
+        <button id="tm-cancel-log">Cancel</button>
+        <button id="tm-confirm-log">Confirm Log</button>
+      </div>
+    `;
+
+    backdrop.style.display = "block";
+    modal.style.display = "block";
+
+    modal.querySelector("#tm-cancel-log")?.addEventListener("click", closeModal);
+    modal.querySelector("#tm-confirm-log")?.addEventListener("click", async () => {
+      try {
+        await confirmSingleLog(issueKey);
+      } catch (err) {
+        showToast(`Log failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  async function confirmSingleLog(issueKey) {
+    const timer = state.timers[issueKey];
+    if (!timer) throw new Error("No timer to log.");
+
+    if (timer.status === "running") {
+      await pauseTimer(issueKey);
+    }
+
+    const elapsedMs = timerElapsedMs(timer);
+    const roundedSeconds = roundToNearestMinuteSeconds(elapsedMs);
+    const started = firstStartDate(timer);
+    const comment = document.getElementById("tm-log-comment")?.value || "";
+
+    if (!started) throw new Error("Timer has no start time.");
+    if (roundedSeconds <= 0) throw new Error("Rounded duration must be greater than zero.");
+
+    await addWorklog(issueKey, started, roundedSeconds, comment);
+    closeModal();
+    await removeTimer(issueKey);
+    showToast(`Logged ${formatDurationForHuman(roundedSeconds)} to ${issueKey}`);
+  }
+
+  function openBulkLogModal() {
+    const candidates = sortTimers(state.timers).filter(timer => timerElapsedMs(timer) > 0);
+    if (!candidates.length) {
+      showToast("No timers with tracked time to log.", true);
+      return;
+    }
+
+    const modal = document.getElementById(MODAL_ID);
+    const backdrop = document.getElementById(BACKDROP_ID);
+    if (!modal || !backdrop) return;
+
+    const rows = candidates.map(timer => {
+      const elapsedMs = timerElapsedMs(timer);
+      const roundedSeconds = roundToNearestMinuteSeconds(elapsedMs);
+      return `
+        <div class="tm-bulk-row" data-issue-key="${escapeHtml(timer.issueKey)}">
+          <div class="tm-bulk-meta">
+            <div><strong>${escapeHtml(timer.issueKey)}</strong>${timer.summary ? ` — ${escapeHtml(timer.summary)}` : ""}</div>
+            <div>${escapeHtml(formatDurationForHuman(roundedSeconds))}</div>
+          </div>
+          <textarea class="tm-bulk-comment" placeholder="Optional comment"></textarea>
+        </div>
+      `;
+    }).join("");
+
+    modal.innerHTML = `
+      <div class="tm-modal-title">Log all timers</div>
+      <div style="margin-bottom:10px; color: rgba(255,255,255,0.72);">Each timer will be logged separately using its first start time and rounded total.</div>
+      ${rows}
+      <div class="tm-modal-actions">
+        <button id="tm-cancel-bulk-log">Cancel</button>
+        <button id="tm-confirm-bulk-log">Log All</button>
+      </div>
+    `;
+
+    backdrop.style.display = "block";
+    modal.style.display = "block";
+
+    modal.querySelector("#tm-cancel-bulk-log")?.addEventListener("click", closeModal);
+    modal.querySelector("#tm-confirm-bulk-log")?.addEventListener("click", async () => {
+      try {
+        await confirmBulkLog();
+      } catch (err) {
+        showToast(`Bulk log failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  async function confirmBulkLog() {
+    const modal = document.getElementById(MODAL_ID);
+    if (!modal) return;
+
+    const rows = Array.from(modal.querySelectorAll(".tm-bulk-row"));
+    for (const row of rows) {
+      const issueKey = row.getAttribute("data-issue-key");
+      const timer = state.timers[issueKey];
+      if (!timer) continue;
+
+      if (timer.status === "running") {
+        await pauseTimer(issueKey);
+      }
+
+      const elapsedMs = timerElapsedMs(timer);
+      const roundedSeconds = roundToNearestMinuteSeconds(elapsedMs);
+      const started = firstStartDate(timer);
+      const comment = row.querySelector(".tm-bulk-comment")?.value || "";
+
+      if (!started || roundedSeconds <= 0) continue;
+
+      await addWorklog(issueKey, started, roundedSeconds, comment);
+      delete state.timers[issueKey];
+    }
+
+    await persist();
+    closeModal();
+    renderAll();
+    showToast("Logged all timers.");
+  }
+
+  function renderTimerRow(timer) {
+    const elapsed = timer.segments.length ? formatElapsed(timerElapsedMs(timer)) : "--:--";
+    const actionButton =
+      timer.status === "running"
+        ? `<button data-action="pause" data-issue-key="${escapeHtml(timer.issueKey)}">Pause</button>`
+        : timer.status === "paused"
+          ? `<button data-action="restart" data-issue-key="${escapeHtml(timer.issueKey)}">Restart</button>`
+          : `<button data-action="start" data-issue-key="${escapeHtml(timer.issueKey)}">Start</button>`;
+
+    return `
+      <div class="tm-row" data-issue-key="${escapeHtml(timer.issueKey)}">
+        <div class="tm-issue-line">
+          <div class="tm-issue-meta">
+            <div class="tm-issue-key">${escapeHtml(timer.issueKey)}</div>
+            <div class="tm-issue-summary">${escapeHtml(timer.summary || "(summary unavailable)")}</div>
+          </div>
+          <div class="tm-elapsed">${escapeHtml(elapsed)}</div>
+        </div>
+        <div class="tm-row-actions" style="margin-top:8px;">
+          ${actionButton}
+          <button data-action="log" data-issue-key="${escapeHtml(timer.issueKey)}">Log</button>
+          <button data-action="remove" data-issue-key="${escapeHtml(timer.issueKey)}">X</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function getDesiredIssueInputValue(detectedIssue) {
+    if (issueInputFocused && state.ui.manuallyEditedIssueInput) {
+      const existing = document.getElementById("tm-issue-input");
+      return existing ? existing.value : detectedIssue || "";
+    }
+
+    if (state.ui.manuallyEditedIssueInput) {
+      const existing = document.getElementById("tm-issue-input");
+      if (existing && existing.value.trim()) return existing.value.trim();
+    }
+
+    return detectedIssue || "";
+  }
+
+  function renderPanel() {
+    ensureUiShell();
+
+    const panel = document.getElementById(UI_ID);
+    const launcher = document.getElementById(LAUNCHER_ID);
+    if (!panel || !launcher) return;
+
+    if (state.ui.hidden) {
+      panel.classList.add("tm-hidden");
+      launcher.style.display = "block";
+      return;
+    }
+
+    panel.classList.remove("tm-hidden");
+    launcher.style.display = "none";
+    panel.classList.toggle("tm-minimized", !!state.ui.minimized);
+
+    const timers = sortTimers(state.timers);
+    const detectedIssue = detectCurrentIssueKey();
+    const currentInputValue = getDesiredIssueInputValue(detectedIssue);
+    const runningCount = timers.filter(t => t.status === "running").length;
+    const pausedCount = timers.filter(t => t.status === "paused").length;
+
+    panel.innerHTML = `
+      <div class="tm-header">
+        <div>Time Logging Timer${state.ui.minimized ? ` (${runningCount} running · ${pausedCount} paused)` : ""}</div>
+        <div class="tm-header-actions">
+          <button class="tm-button" id="tm-log-all">Log all</button>
+          <button class="tm-button" id="tm-toggle-min">${state.ui.minimized ? "Max" : "Min"}</button>
+          <button class="tm-button" id="tm-hide-panel">X</button>
+        </div>
+      </div>
+
+      <div class="tm-body">
+        ${timers.length ? timers.map(renderTimerRow).join("") : `
+          <div class="tm-row">
+            <div class="tm-issue-line">
+              <div class="tm-issue-meta">
+                <div class="tm-issue-key">No timers yet</div>
+                <div class="tm-issue-summary">Start a timer for the current issue or enter a key manually.</div>
+              </div>
+              <div class="tm-elapsed">--:--</div>
+            </div>
+          </div>
+        `}
+
+        <div class="tm-footer">
+          <div class="tm-footer-label">Start Issue</div>
+          <div class="tm-footer-entry">
+            <input type="text" id="tm-issue-input" value="${escapeHtml(currentInputValue || "")}" placeholder="MEAL-123" />
+            <div class="tm-footer-actions">
+              <button id="tm-start-current">Start</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    wirePanelEvents();
+  }
+
+  function renderAll() {
+    renderPanel();
+  }
+
+  function updateElapsedDisplays() {
+    const rows = document.querySelectorAll(`#${UI_ID} .tm-row[data-issue-key]`);
+    rows.forEach(row => {
+      const issueKey = row.getAttribute("data-issue-key");
+      const timer = state.timers[issueKey];
+      const elapsedNode = row.querySelector(".tm-elapsed");
+      if (!timer || !elapsedNode) return;
+      elapsedNode.textContent = timer.segments.length ? formatElapsed(timerElapsedMs(timer)) : "--:--";
+    });
+  }
+
+  function syncIssueInput() {
+    const input = document.getElementById("tm-issue-input");
+    if (!input || issueInputFocused || state.ui.manuallyEditedIssueInput) return;
+
+    const detected = detectCurrentIssueKey() || "";
+    if ((input.value || "") !== detected) {
+      input.value = detected;
+    }
+  }
+
+  function handleUrlChange() {
+    const currentHref = location.href;
+    if (currentHref === lastKnownHref) return;
+    lastKnownHref = currentHref;
+    scheduleRender();
+  }
+
+  function installNavigationWatcher() {
+    const originalPushState = history.pushState;
+    const originalReplaceState = history.replaceState;
+
+    history.pushState = function (...args) {
+      const result = originalPushState.apply(this, args);
+      queueMicrotask(handleUrlChange);
+      return result;
+    };
+
+    history.replaceState = function (...args) {
+      const result = originalReplaceState.apply(this, args);
+      queueMicrotask(handleUrlChange);
+      return result;
+    };
+
+    window.addEventListener("popstate", handleUrlChange);
+    window.addEventListener("hashchange", handleUrlChange);
+    window.addEventListener("focus", () => {
+      updateElapsedDisplays();
+      syncIssueInput();
+    });
+    window.addEventListener("pageshow", () => {
+      updateElapsedDisplays();
+      syncIssueInput();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        updateElapsedDisplays();
+        syncIssueInput();
+      }
+    });
+
+    navObserver = new MutationObserver(() => {
+      handleUrlChange();
+      syncIssueInput();
+    });
+
+    navObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true
+    });
+  }
+
+  function startTicking() {
+    if (tickIntervalHandle) {
+      clearInterval(tickIntervalHandle);
+    }
+
+    tickIntervalHandle = window.setInterval(() => {
+      updateElapsedDisplays();
+      syncIssueInput();
+    }, 1000);
+  }
+
+  function wirePanelEvents() {
+    document.getElementById("tm-toggle-min")?.addEventListener("click", async () => {
+      state.ui.minimized = !state.ui.minimized;
+      await persist();
+      renderAll();
+    });
+
+    document.getElementById("tm-hide-panel")?.addEventListener("click", async () => {
+      state.ui.hidden = true;
+      await persist();
+      renderAll();
+    });
+
+    document.getElementById("tm-log-all")?.addEventListener("click", () => {
+      openBulkLogModal();
+    });
+
+    document.querySelectorAll(`#${UI_ID} [data-action]`).forEach(button => {
+      button.addEventListener("click", async () => {
+        const action = button.getAttribute("data-action");
+        const issueKey = button.getAttribute("data-issue-key");
+        if (!issueKey) return;
+
+        try {
+          if (action === "pause") {
+            await pauseTimer(issueKey);
+            showToast(`Paused ${issueKey}`);
+          } else if (action === "restart" || action === "start") {
+            await restartTimer(issueKey);
+            showToast(`${action === "start" ? "Started" : "Restarted"} ${issueKey}`);
+          } else if (action === "log") {
+            const timer = state.timers[issueKey];
+            if (timer?.status === "running") {
+              await pauseTimer(issueKey);
+            }
+            openSingleLogModal(issueKey);
+          } else if (action === "remove") {
+            const timer = state.timers[issueKey];
+            if (!timer) return;
+            const elapsedMs = timerElapsedMs(timer);
+            const ok = window.confirm(
+              elapsedMs > 0
+                ? `Discard timer for ${issueKey} without logging?`
+                : `Remove timer for ${issueKey}?`
+            );
+            if (!ok) return;
+            await removeTimer(issueKey);
+            showToast(`Removed timer for ${issueKey}`);
+          }
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    });
+
+    const input = document.getElementById("tm-issue-input");
+    input?.addEventListener("focus", () => {
+      issueInputFocused = true;
+    });
+    input?.addEventListener("blur", async () => {
+      issueInputFocused = false;
+      if (!input.value.trim()) {
+        state.ui.manuallyEditedIssueInput = false;
+        await persist();
+        syncIssueInput();
+      }
+    });
+    input?.addEventListener("input", async () => {
+      state.ui.manuallyEditedIssueInput = true;
+      await persist();
+    });
+
+    document.getElementById("tm-start-current")?.addEventListener("click", async () => {
+      const key = (document.getElementById("tm-issue-input")?.value || "").trim().toUpperCase();
+      if (!key) {
+        showToast("Enter an issue key first.", true);
+        return;
+      }
+      if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(key)) {
+        showToast("Issue key format should look like MEAL-123.", true);
+        return;
+      }
+
+      try {
+        const issue = await fetchIssue(key);
+        const summary = issue?.fields?.summary || "";
+        await startTimerForIssue(key, summary);
+        state.ui.manuallyEditedIssueInput = false;
+        syncIssueInput();
+        await persist();
+        showToast(`Started ${key}`);
+      } catch (err) {
+        showToast(`Could not start ${key}: ${err.message}`, true);
+      }
+    });
+  }
+
+  async function init() {
+    state = normalizeState(await getValue(STORAGE_KEY, null));
+    await persist();
+    lastKnownHref = location.href;
+
+    ensureUiShell();
+    renderAll();
+    syncIssueInput();
+
+    if (typeof GM_registerMenuCommand === "function") {
+      GM_registerMenuCommand("Show/Hide Time Logger", async () => {
+        state.ui.hidden = !state.ui.hidden;
+        await persist();
+        renderAll();
+      });
+
+      GM_registerMenuCommand("Clear Timer State", async () => {
+        const ok = window.confirm("Clear saved timer state?");
+        if (!ok) return;
+        state = deepClone(DEFAULT_STATE);
+        await persist();
+        renderAll();
+      });
+    }
+
+    installNavigationWatcher();
+    startTicking();
+  }
+
+  init().catch(err => {
+    console.error("Jira Time Logger Phase 2 init failed:", err);
+  });
+})();
